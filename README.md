@@ -1,13 +1,9 @@
-# ASN Processing Result API Documentation
+# ASN Upload and Processing Result API Documentation
 
-Public integration documentation for the Business Central `asnProcessingResults` endpoint.
+The [integration guide](https://luminyscorp.github.io/asn-processing-result-api-docs/) covers the Business Central `asnValidationRequests` and `asnProcessingResults` endpoints.
 
-The published site explains:
+Use the [PowerShell examples](https://luminyscorp.github.io/asn-processing-result-api-docs/#upload) to create a request with `POST`, upload an XLSX with `PATCH` and `If-Match`, and read the request back with `GET`.
 
-- the boundary between file validation and downstream ASN processing;
-- how `asnValidationRequests.id` becomes `sourceRequestId`;
-- the recommended SRM polling flow;
-- stable processing states, failure stages, and error handling;
-- request and response examples without credentials or tenant-specific identifiers.
+The guide also covers the transition from file validation to ASN processing, how to use `asnValidationRequests.id` as `sourceRequestId`, and when SRM should continue polling or display a failure reason. All request and response examples use illustrative data.
 
 The site is published automatically through GitHub Pages.
