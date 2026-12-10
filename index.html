@@ -3,8 +3,8 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="Business Central ASN Processing Result API integration guide">
-  <title>ASN Processing Result API</title>
+  <meta name="description" content="SRM 对接 Business Central 的 ASN 上传、校验和处理结果轮询示例">
+  <title>ASN 上传、校验与处理结果 API</title>
   <style>
     :root{--navy:#102a43;--blue:#1769aa;--teal:#0f8b8d;--ink:#243b53;--muted:#627d98;--line:#d9e2ec;--bg:#f4f7fa;--white:#fff;--code:#10212f;--red:#c92a2a;--green:#087f5b}
     *{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.65 Inter,system-ui,-apple-system,"Segoe UI",sans-serif}a{color:var(--blue)}
@@ -19,30 +19,84 @@
 <body>
   <header><div class="wrap">
     <div class="eyebrow">Business Central Integration</div>
-    <h1>ASN Processing Result API</h1>
-    <p class="lead">供 SRM 查询 ASN 在 Business Central 中的后续处理状态、失败阶段和完整错误原因。只读接口，不负责上传、重试、取消或删除 ASN。</p>
-    <div class="badges"><span class="badge">Publisher: art</span><span class="badge">Group: integration</span><span class="badge">Version: v1.0</span><span class="badge">Entity: asnProcessingResults</span></div>
+    <h1>ASN 上传、校验与处理结果 API</h1>
+    <p class="lead">SRM 通过 asnValidationRequests 上传 Excel 并查询校验结果，再通过 asnProcessingResults 查询采购单过账、调拨单创建和失败原因。</p>
+    <div class="badges"><span class="badge">Publisher: art</span><span class="badge">Group: integration</span><span class="badge">Version: v1.0</span></div>
   </div></header>
   <div class="wrap layout">
-    <nav><a href="#boundary">接口边界</a><a href="#endpoint">Endpoint</a><a href="#request-id">Request ID</a><a href="#flow">SRM 流程</a><a href="#fields">字段</a><a href="#states">状态</a><a href="#example">示例</a></nav>
+    <nav><a href="#boundary">接口边界</a><a href="#create-request">POST 创建请求</a><a href="#upload-file">PATCH 上传文件</a><a href="#endpoint">结果查询地址</a><a href="#request-id">Request ID</a><a href="#flow">SRM 流程</a><a href="#fields">字段</a><a href="#states">状态</a><a href="#example">处理失败示例</a></nav>
     <main>
       <section id="boundary"><h2>接口边界</h2>
         <div class="grid"><div class="card"><strong>Validation API</strong>验证 Excel 并导入 ASN staging tables。</div><div class="card"><strong>Result API</strong>报告 PO 过账、TO 创建和 reconciliation 结果。</div><div class="card"><strong>Read only</strong>不执行写入或重试操作。</div></div>
         <p class="callout"><code>asnValidationRequests = Passed</code> 只代表文件验证和导入成功，不代表 Purchase Order 或 Transfer Order 已处理成功。</p>
       </section>
-      <section id="endpoint"><h2>Endpoint</h2>
+      <section id="upload"><h2 id="create-request">POST 创建上传请求</h2>
+        <p>下面两段 PowerShell 7 命令在同一会话中依次运行。将 <code>BC_COMPANY_API</code> 环境变量设为目标沙盒的公司 API 地址（格式如下），将 <code>BC_ACCESS_TOKEN</code> 设为具有该公司接口权限的 Business Central 访问令牌。在当前目录准备好有效的 ASN 工作簿 <code>ASN-EXAMPLE.xlsx</code>。</p>
+        <pre><code>https://api.businesscentral.dynamics.com/v2.0/{tenantId}/{environment}/api/art/integration/v1.0/companies({companyId})</code></pre>
+        <p>向集合 <code>/asnValidationRequests</code> 发送 JSON 正文 <code>{"fileName":"ASN-EXAMPLE.xlsx"}</code>。保存创建响应中的 <code>id</code> 和 <code>@odata.etag</code>，上传文件时会用到。</p>
+        <pre><code id="post-example" class="language-powershell">$companyApi = $env:BC_COMPANY_API.TrimEnd('/')
+$file = Get-Item -LiteralPath './ASN-EXAMPLE.xlsx' -ErrorAction Stop
+$headers = @{
+    Authorization = "Bearer $env:BC_ACCESS_TOKEN"
+    Accept = 'application/json'
+    Prefer = 'return=representation'
+}
+$create = @{
+    Method = 'Post'
+    Uri = "$companyApi/asnValidationRequests"
+    Headers = $headers
+    ContentType = 'application/json; charset=utf-8'
+    Body = @{ fileName = $file.Name } | ConvertTo-Json -Compress
+}
+$request = Invoke-RestMethod @create -ErrorAction Stop
+$requestUri = '{0}({1})' -f $create.Uri, $request.id</code></pre>
+        <p>创建成功返回 HTTP 201。以下是示例响应的部分字段，此时 BC 正在等待文件。</p>
+        <pre><code id="post-response" class="language-json">{
+  "@odata.etag": "W/\"example-etag\"",
+  "id": "11111111-2222-4333-8444-555555555555",
+  "fileName": "ASN-EXAMPLE.xlsx",
+  "byteSize": 0,
+  "status": "WaitingForFile"
+}</code></pre>
+      </section>
+      <section id="upload-file"><h2>PATCH 上传 Excel 文件</h2>
+        <p>向刚创建的单条记录 <code>/asnValidationRequests({id})</code> 上传。JSON 正文形如 <code>{"excelContent":"{base64OfWorkbook}"}</code>，其中的值由下例根据完整 XLSX 文件的原始字节生成。请求头 <code>If-Match</code> 使用创建响应里的 ETag，包括其中的引号。BC 也支持 <code>If-Match: *</code>。</p>
+        <pre><code id="patch-example" class="language-powershell">$bytes = [IO.File]::ReadAllBytes($file.FullName)
+$encoded = [Convert]::ToBase64String($bytes)
+$upload = @{
+    Method = 'Patch'
+    Uri = $requestUri
+    Headers = $headers + @{ 'If-Match' = $request.'@odata.etag' }
+    ContentType = $create.ContentType
+    Body = @{ excelContent = $encoded } | ConvertTo-Json -Compress
+}
+$null = Invoke-RestMethod @upload -ErrorAction Stop
+$state = Invoke-RestMethod -Method Get -Uri $requestUri -Headers $headers -ErrorAction Stop
+$state | Select-Object id, fileName, byteSize, status, validationResult</code></pre>
+        <p>文件接收成功后进入 <code>Pending</code>。用同一地址 GET 可核对 <code>byteSize</code> 是否等于文件字节数。后台作业运行后，读回的状态会继续变化。以下示例工作簿为 18,432 字节。</p>
+        <pre><code id="upload-readback" class="language-json">{
+  "id": "11111111-2222-4333-8444-555555555555",
+  "fileName": "ASN-EXAMPLE.xlsx",
+  "byteSize": 18432,
+  "status": "Pending",
+  "validationResult": ""
+}</code></pre>
+        <p>如果上传响应中断或返回 HTTP 412，先 GET 原请求。只有状态仍为 <code>WaitingForFile</code> 时才使用最新 ETag 补传。看到 <code>Pending</code>、<code>Validating</code>、<code>Validated</code> 或 <code>Processing</code> 时继续查原请求。</p>
+        <p>例如，校验失败的请求可能返回以下字段。SRM 应显示 <code>validationResult</code> 并结束本次轮询。只有收到 <code>Passed</code> 后才用原请求的 <code>id</code> 作为 <code>sourceRequestId</code> 查询处理结果。</p>
+        <pre><code id="validation-failure" class="language-json">{
+  "id": "11111111-2222-4333-8444-555555555555",
+  "status": "Failed",
+  "validationResult": "ASN document ASN-EXAMPLE Target Rec. No. 1 Warehouse DEMO_SOURCE and Ship To Subinv DEMO_DEST do not have an active mapping."
+}</code></pre>
+      </section>
+      <section id="endpoint"><h2>处理结果查询地址</h2>
         <pre><code>GET https://api.businesscentral.dynamics.com/v2.0/{tenantId}/{environment}/api/art/integration/v1.0/companies({companyId})/asnProcessingResults</code></pre>
         <p>使用与 <code>asnValidationRequests</code> 相同的 Microsoft Entra / Business Central OAuth 身份验证及公司上下文。</p>
       </section>
       <section id="request-id"><h2>Request ID 是什么？</h2>
         <p>SRM 创建 <code>asnValidationRequests</code> 后，BC 返回记录中的 <code>id</code> 就是 Request ID。它不是文件名、DOCUMENT NUM 或 Invoice Number。</p>
-        <pre><code>{
-  "id": "{validation-request-guid}",
-  "fileName": "example.xlsx",
-  "status": "Pending"
-}</code></pre>
-        <p>后续将这个 <code>id</code> 作为 <code>sourceRequestId</code> 查询：</p>
-        <pre><code>GET .../asnProcessingResults?$filter=sourceRequestId eq {validation-request-guid}</code></pre>
+        <p>下面的查询沿用 POST 示例的请求 ID，使用同一个公司 API 地址。</p>
+        <pre><code>GET {companyApi}/asnProcessingResults?$filter=sourceRequestId eq 11111111-2222-4333-8444-555555555555</code></pre>
         <p class="callout warning">一个 Excel 可以包含多个 DOCUMENT NUM，因此一个 Request ID 可能返回多条 ASN Processing Result。</p>
       </section>
       <section id="flow"><h2>SRM 推荐流程</h2>
