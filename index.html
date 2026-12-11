@@ -24,11 +24,29 @@
     <div class="badges"><span class="badge">Publisher: art</span><span class="badge">Group: integration</span><span class="badge">Version: v1.0</span></div>
   </div></header>
   <div class="wrap layout">
-    <nav><a href="#boundary">接口边界</a><a href="#create-request">POST 创建请求</a><a href="#upload-file">PATCH 上传文件</a><a href="#endpoint">结果查询地址</a><a href="#request-id">Request ID</a><a href="#flow">SRM 流程</a><a href="#fields">字段</a><a href="#states">状态</a><a href="#example">处理失败示例</a></nav>
+    <nav><a href="#boundary">接口边界</a><a href="#overview">两个接口怎么串</a><a href="#create-request">POST 创建请求</a><a href="#upload-file">PATCH 上传文件</a><a href="#endpoint">结果查询地址</a><a href="#request-id">Request ID</a><a href="#flow">SRM 定时作业</a><a href="#fields">字段</a><a href="#states">处理状态</a><a href="#resubmit">失败与重传</a><a href="#polling">轮询间隔</a><a href="#example">处理失败示例</a><a href="#pending">待确认</a></nav>
     <main>
       <section id="boundary"><h2>接口边界</h2>
         <div class="grid"><div class="card"><strong>Validation API</strong>验证 Excel 并导入 ASN staging tables。</div><div class="card"><strong>Result API</strong>报告 PO 过账、TO 创建和 reconciliation 结果。</div><div class="card"><strong>Read only</strong>不执行写入或重试操作。</div></div>
         <p class="callout"><code>asnValidationRequests = Passed</code> 只代表文件验证和导入成功，不代表 Purchase Order 或 Transfer Order 已处理成功。</p>
+      </section>
+      <section id="overview"><h2>两个接口怎么串起来</h2>
+        <p>两个接口各管一段，用<strong>同一个 id</strong> 串起来：先查 <code>asnValidationRequests({id})</code>，看到 <code>Passed</code> 后再用这个 id 作为 <code>sourceRequestId</code> 查 <code>asnProcessingResults</code>。不需要把第一个接口的报错合并到第二个接口：校验没通过就不会生成 ASN Document，校验失败原因只在第一个接口的 <code>validationResult</code> 里。</p>
+        <table><thead><tr><th>阶段</th><th>查哪个接口</th><th>查询方式</th><th>失败原因字段</th></tr></thead><tbody>
+          <tr><td>① 文件校验与导入</td><td><code>asnValidationRequests</code></td><td><code>GET /asnValidationRequests({id})</code></td><td><code>validationResult</code></td></tr>
+          <tr><td>② 过账采购单、创建调拨单</td><td><code>asnProcessingResults</code></td><td><code>GET /asnProcessingResults?$filter=sourceRequestId eq {id}</code></td><td><code>errorMessage</code>、<code>failureStage</code></td></tr>
+        </tbody></table>
+        <h3>① asnValidationRequests.status</h3>
+        <table><thead><tr><th>status</th><th>含义</th><th>是否最终</th><th>SRM 动作</th></tr></thead><tbody>
+          <tr><td><span class="state wait">WaitingForFile</span></td><td>已创建请求，尚未收到文件</td><td>否</td><td>执行 PATCH 上传。</td></tr>
+          <tr><td><span class="state wait">Pending</span></td><td>文件已收到，排队等待校验</td><td>否</td><td>显示“校验中”，继续查 ①。</td></tr>
+          <tr><td><span class="state wait">Validating</span></td><td>正在校验</td><td>否</td><td>继续查 ①。</td></tr>
+          <tr><td><span class="state wait">Validated</span></td><td>校验通过，等待导入</td><td>否</td><td>继续查 ①。</td></tr>
+          <tr><td><span class="state wait">Processing</span></td><td>正在导入</td><td>否</td><td>继续查 ①。</td></tr>
+          <tr><td><span class="state fail">Failed</span></td><td>校验或导入失败</td><td>是</td><td>显示 <code>validationResult</code>，停止查询这个 id。</td></tr>
+          <tr><td><span class="state ok">Passed</span></td><td>校验和导入成功</td><td>① 结束</td><td><strong>改查 ②</strong>，不要在这里结束。</td></tr>
+        </tbody></table>
+        <p class="callout warning"><code>Passed</code> 只代表文件已导入 BC，不代表采购单已过账或调拨单已创建。旧版 PDF《ASN Validation Request API User Guide v1.0》把 Passed 写成“停止轮询、提交完成”，以本页为准。</p>
       </section>
       <section id="upload"><h2 id="create-request">POST 创建上传请求</h2>
         <p>下面两段 PowerShell 7 命令在同一会话中依次运行。将 <code>BC_COMPANY_API</code> 环境变量设为目标沙盒的公司 API 地址（格式如下），将 <code>BC_ACCESS_TOKEN</code> 设为具有该公司接口权限的 Business Central 访问令牌。在当前目录准备好有效的 ASN 工作簿 <code>ASN-EXAMPLE.xlsx</code>。</p>
@@ -99,16 +117,78 @@ $state | Select-Object id, fileName, byteSize, status, validationResult</code></
         <pre><code>GET {companyApi}/asnProcessingResults?$filter=sourceRequestId eq 11111111-2222-4333-8444-555555555555</code></pre>
         <p class="callout warning">一个 Excel 可以包含多个 DOCUMENT NUM，因此一个 Request ID 可能返回多条 ASN Processing Result。</p>
       </section>
-      <section id="flow"><h2>SRM 推荐流程</h2>
-        <ol><li>创建 <code>asnValidationRequests</code> 并上传 Excel。</li><li>轮询 Validation Request，直到 <code>Passed</code> 或 <code>Failed</code>。</li><li>Validation 失败时显示 <code>validationResult</code>，停止后续处理。</li><li>Validation 通过后，用返回的 <code>id</code> 查询 <code>asnProcessingResults</code>。</li><li>任何结果 <code>isTerminal=false</code> 时继续轮询。</li><li>BC 原始状态为 <code>Post PO Error</code>、<code>Create TO Error</code> 或 <code>Needs Review</code> 时，显示 <code>failureStage</code> 与 <code>errorMessage</code>。</li><li>所有结果的 BC 原始状态均为 <code>Completed</code> 后，才显示 ASN 处理完成。</li></ol>
-        <p class="callout warning">Validation 刚通过时结果可能暂时为空，因为后续 Job Queue 是异步处理。空数组不是失败，应稍后重试。</p>
+      <section id="flow"><h2>SRM 定时作业：按阶段分派</h2>
+        <p>SRM 每次上传保存一条记录，以 POST 返回的 <code>id</code> 为唯一键（文件名可以重复，不能当键），并保存一个阶段字段：</p>
+        <table><thead><tr><th>stage</th><th>含义</th><th>定时作业查哪个接口</th></tr></thead><tbody>
+          <tr><td><code>VALIDATING</code></td><td>校验中</td><td>①</td></tr>
+          <tr><td><code>PROCESSING</code></td><td>处理中</td><td>②，正常间隔</td></tr>
+          <tr><td><code>ATTENTION</code></td><td>出错，等待 Luminys 在 BC 处理</td><td>②，降低频率</td></tr>
+          <tr><td><code>DONE</code></td><td>全部完成</td><td>不再查</td></tr>
+          <tr><td><code>FAILED</code></td><td>最终失败</td><td>不再查</td></tr>
+        </tbody></table>
+        <pre><code>every SRM_JOB_INTERVAL (5~10 分钟):
+  for asn in SRM.asn where stage in (VALIDATING, PROCESSING, ATTENTION) and nextPollAt &lt;= now:
+
+    if asn.stage == VALIDATING:
+      r = GET asnValidationRequests({asn.requestId})
+      if r.status == "Failed":  asn.stage = FAILED; show r.validationResult
+      elif r.status == "Passed": asn.stage = PROCESSING; asn.nextPollAt = now
+      elif now - asn.stageEnteredAt &gt; VALIDATION_TIMEOUT: alert Luminys
+      continue
+
+    rows = GET asnProcessingResults?$filter=sourceRequestId eq {asn.requestId}
+    if rows is empty:
+      if asn 以前查到过结果: asn.stage = FAILED; show "已在 BC 删除"
+      elif now - asn.stageEnteredAt &gt; EMPTY_RESULT_GRACE: alert Luminys
+      continue
+    save each row (documentNo, status, processingState, failureStage, errorMessage)
+
+    final(row)   = row.processingState in ("Succeeded", "Canceled")
+                   or (row.processingState == "Failed" and row.failureStage == "PostPurchaseOrder")
+    waiting(row) = row.processingState == "NeedsReview"
+                   or (row.processingState == "Failed" and row.failureStage == "CreateTransferOrder")
+
+    if all rows final:
+      asn.stage = DONE if all rows Succeeded else FAILED
+    elif any row waiting:
+      asn.stage = ATTENTION; show errorMessage; asn.nextPollAt = now + ATTENTION_INTERVAL
+    else:
+      asn.stage = PROCESSING; asn.nextPollAt = now + SRM_JOB_INTERVAL</code></pre>
+        <p class="callout"><code>ATTENTION</code> 仍在轮询，只是间隔变长。Luminys 在 BC 修好后该单会变成 <code>Completed</code>，SRM 下一次查询就会改为 <code>DONE</code>。</p>
+        <p class="callout warning">BC 在把校验请求置为 <code>Passed</code> 的同一事务里生成 ASN Document，正常情况下 <code>Passed</code> 后立即能查到结果。之前查到过、后来查不到，说明该单已在 BC 删除。</p>
       </section>
       <section id="fields"><h2>核心字段</h2><table><thead><tr><th>字段</th><th>含义及用法</th></tr></thead><tbody>
-        <tr><td><code>sourceRequestId</code></td><td>Validation Request 的 ID；推荐查询条件。</td></tr><tr><td><code>documentNo</code></td><td>Excel 中的 DOCUMENT NUM。</td></tr><tr><td><code>status</code></td><td>BC 当前 ASN Document 的原始状态，例如 New、PO Posted、Post PO Error 或 Completed。</td></tr><tr><td><code>processingState</code></td><td>由原始状态归并出的稳定 SRM 流程状态，便于程序判断。</td></tr><tr><td><code>isTerminal</code></td><td><code>true</code> 时停止轮询此 ASN。</td></tr><tr><td><code>failureStage</code></td><td>PostPurchaseOrder、CreateTransferOrder 或 Reconciliation。</td></tr><tr><td><code>errorMessage</code></td><td>BC 保存的最新完整错误，应展示给用户并记录日志。</td></tr><tr><td><code>attemptCount</code></td><td>处理尝试次数，用于审计。</td></tr>
+        <tr><td><code>sourceRequestId</code></td><td>Validation Request 的 ID；推荐查询条件。</td></tr><tr><td><code>documentNo</code></td><td>Excel 中的 DOCUMENT NUM。</td></tr><tr><td><code>status</code></td><td>BC 当前 ASN Document 的原始状态，例如 New、PO Posted、Post PO Error 或 Completed。</td></tr><tr><td><code>processingState</code></td><td>由原始状态归并出的稳定 SRM 流程状态，便于程序判断。</td></tr><tr><td><code>isTerminal</code></td><td>是否最终状态。修正发布前请按“处理状态”表判断，见下方说明。</td></tr><tr><td><code>failureStage</code></td><td>PostPurchaseOrder、CreateTransferOrder 或 Reconciliation。</td></tr><tr><td><code>errorMessage</code></td><td>BC 保存的最新完整错误，应展示给用户并记录日志。</td></tr><tr><td><code>attemptCount</code></td><td>处理尝试次数，用于审计。</td></tr>
       </tbody></table></section>
-      <section id="states"><h2>BC 当前 ASN 状态与 API 映射</h2><table><thead><tr><th>BC 原始 status</th><th>processingState</th><th>isTerminal</th><th>SRM 行为</th></tr></thead><tbody>
-        <tr><td><span class="state wait">New</span></td><td>Pending</td><td>false</td><td>等待处理并继续轮询。</td></tr><tr><td><span class="state wait">Processing</span></td><td>InProgress</td><td>false</td><td>显示处理中并继续轮询。</td></tr><tr><td><span class="state wait">PO Posted</span></td><td>InProgress</td><td>false</td><td>PO 已过账，继续等待 TO 处理。</td></tr><tr><td><span class="state fail">Post PO Error</span></td><td>Failed</td><td>true</td><td>显示 PO 过账失败原因。</td></tr><tr><td><span class="state fail">Create TO Error</span></td><td>Failed</td><td>true</td><td>显示 Transfer Order 创建失败原因。</td></tr><tr><td><span class="state fail">Needs Review</span></td><td>NeedsReview</td><td>true</td><td>停止自动处理并提示人工检查。</td></tr><tr><td><span class="state ok">Completed</span></td><td>Succeeded</td><td>true</td><td>显示 ASN 处理成功。</td></tr><tr><td><span class="state wait">Canceled</span></td><td>Canceled</td><td>true</td><td>显示已取消。</td></tr>
-      </tbody></table><p class="callout warning">BC 枚举空格在 OData JSON 中可能编码为 <code>_x0020_</code>，如 <code>Post_x0020_PO_x0020_Error</code>。请用 <code>processingState</code> 和 <code>failureStage</code> 做程序判断。</p></section>
+      <section id="states"><h2>② 处理状态与 SRM 动作</h2><table><thead><tr><th>BC 原始 status</th><th>processingState</th><th>failureStage</th><th>是否最终</th><th>SRM 行为</th></tr></thead><tbody>
+        <tr><td><span class="state wait">New</span></td><td>Pending</td><td></td><td>否</td><td>显示处理中并继续轮询。</td></tr>
+        <tr><td><span class="state wait">Processing</span></td><td>InProgress</td><td></td><td>否</td><td>显示处理中并继续轮询。</td></tr>
+        <tr><td><span class="state wait">PO Posted</span></td><td>InProgress</td><td></td><td>否</td><td>PO 已过账，继续等待 TO 处理。</td></tr>
+        <tr><td><span class="state fail">Post PO Error</span></td><td>Failed</td><td>PostPurchaseOrder</td><td>是</td><td>显示 <code>errorMessage</code>。BC 未生成收货，可按重传规则重传。</td></tr>
+        <tr><td><span class="state fail">Create TO Error</span></td><td>Failed</td><td>CreateTransferOrder</td><td><strong>否</strong></td><td>显示 <code>errorMessage</code> 并提示“Luminys 处理中”。<strong>采购单已过账，不能删单重传。</strong>降频继续轮询，BC 重建调拨单后变为 Completed。</td></tr>
+        <tr><td><span class="state fail">Needs Review</span></td><td>NeedsReview</td><td>Reconciliation</td><td><strong>否</strong></td><td>显示 <code>errorMessage</code> 并提示“Luminys 核对中”，降频继续轮询。之后可能变为 New、PO Posted、Create TO Error 或 Completed。</td></tr>
+        <tr><td><span class="state ok">Completed</span></td><td>Succeeded</td><td></td><td>是</td><td>显示 ASN 处理成功。</td></tr>
+        <tr><td><span class="state wait">Canceled</span></td><td>Canceled</td><td></td><td>是</td><td>显示已取消。</td></tr>
+      </tbody></table>
+      <p class="callout danger"><strong>isTerminal 说明</strong>：当前 UAT 版本接口对 <code>Create TO Error</code> 和 <code>Needs Review</code> 返回 <code>isTerminal=true</code>，与 BC 状态机不符，正在修正。修正发布前，请按上表“是否最终”列判断，不要仅凭 <code>isTerminal</code> 停止轮询。</p>
+      <p class="callout warning">BC 枚举空格在 OData JSON 中可能编码为 <code>_x0020_</code>，如 <code>Post_x0020_PO_x0020_Error</code>。请用 <code>processingState</code> 和 <code>failureStage</code> 做程序判断。</p></section>
+      <section id="resubmit"><h2>失败与重传</h2><table><thead><tr><th>状态</th><th>采购单已过账</th><th>能否重传</th><th>说明</th></tr></thead><tbody>
+        <tr><td>① Failed</td><td>否</td><td>可以</td><td>修改 Excel 后重新 POST 和 PATCH，得到新的 id。</td></tr>
+        <tr><td>② Post PO Error</td><td>否</td><td>可以，需先删除 BC 旧单</td><td>BC 以 DOCUMENT NUM 为主键。旧单未删除时重传同一 DOCUMENT NUM，会在 ① 返回 Failed：<code>ASN document … already exists. Delete the entire eligible ASN document before uploading it again.</code> 删除由 Luminys 在 BC 操作，API 不提供删除。</td></tr>
+        <tr><td>② Canceled</td><td>否</td><td>可以，需先删除 BC 旧单</td><td>同上。</td></tr>
+        <tr><td>② Create TO Error</td><td><strong>是</strong></td><td><strong>不可以</strong></td><td>删单重传会重复收货。由 Luminys 在 BC 重建调拨单。</td></tr>
+        <tr><td>② Needs Review</td><td>视情况</td><td>不要自行重传</td><td>由 Luminys 核对后决定继续处理或删单请供应商重传。</td></tr>
+      </tbody></table></section>
+      <section id="polling"><h2>建议轮询间隔与超时</h2>
+        <p>BC 的校验和处理都由 Job Queue 定时执行，查得更勤不会更快出结果。SRM 的 5~10 分钟定时作业即可满足需要。</p>
+        <table><thead><tr><th>阶段</th><th>建议间隔</th><th>建议超时提醒</th></tr></thead><tbody>
+          <tr><td>校验中（①）</td><td>5 分钟</td><td>2 小时仍未到 Passed / Failed，提醒 Luminys</td></tr>
+          <tr><td>处理中（② New / Processing / PO Posted）</td><td>5~10 分钟</td><td>4 小时仍未到最终状态，提醒 Luminys</td></tr>
+          <tr><td>等待 Luminys（② Create TO Error / Needs Review）</td><td>30~60 分钟</td><td>7 天后停止自动查询，提示联系 Luminys</td></tr>
+          <tr><td>HTTP 429 / 5xx / 网络错误</td><td>下一轮再查，429 遵守 Retry-After</td><td>连续 3 轮失败提醒 SRM 运维</td></tr>
+        </tbody></table>
+        <p>以上数值为建议值，可按双方运维习惯调整。</p>
+      </section>
       <section id="example"><h2>失败返回示例</h2><pre><code>{
   "sourceRequestId": "{validation-request-guid}",
   "documentNo": "VN-EXAMPLE-1",
@@ -125,6 +205,9 @@ $state | Select-Object id, fileName, byteSize, status, validationResult</code></
   "transferOrderCount": 0,
   "warehouseReceiptCount": 0
 }</code></pre><p class="callout danger">本文档说明 BC API 契约，不代表任何特定 SRM 前端已经完成接入。</p></section>
+      <section id="pending"><h2>待确认</h2>
+        <p class="callout warning"><strong>仓库收货单号回传</strong>：<code>Completed</code> 表示 BC 已创建仓库收货单。本接口目前只返回数量 <code>warehouseReceiptCount</code>，不返回单号。SRM 获取 Warehouse Receipt 单号及其过账状态的方式待双方确认。</p>
+      </section>
     </main>
   </div>
   <footer>Public API integration reference · No credentials, tenant IDs, company IDs, or access tokens are included.</footer>
